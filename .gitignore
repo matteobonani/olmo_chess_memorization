@@ -9,10 +9,6 @@ env/
 .idea/
 .vscode/
 
-dolma3_chess/*
-!dolma3_chess/seen_final.csv
-!dolma3_chess/unseen_2000.csv
-
 *.pgn
 *.pgn.zst
 *.csv.zst
