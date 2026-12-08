@@ -2,10 +2,13 @@
 
 Uso:   python run_lab.py --model olmo31-32b-instruct --format pgn
        python run_lab.py --model all --format all --limit 20                 (pilota)
-       python run_lab.py --model olmo31-32b-think --format pgn --think-budget 4096 --max-unseen 300 --gpu-mem 0.85 --fp8
+       python run_lab.py --model olmo31-32b-think --format pgn --max-seen 300 --max-unseen 300 \
+                         --think-budget 4096 --gpu-mem 0.85 --fp8 --kv-fp8
 Ogni puzzle viene testato in versione originale e ribaltata (--version per sceglierne una sola).
-Ogni risultato viene salvato appena il suo puzzle è finito: se il lancio si ferma, rilanciandolo
-riparte dai puzzle mancanti. Risultati in results/<model>_<format>.jsonl.
+Ordine: un visto, un mai visto, un visto, ... (ognuno seguito dal suo ribaltato), sempre lo stesso:
+se il lancio si ferma prima della fine, i puzzle fatti sono comunque un campione equilibrato.
+Ogni risultato viene salvato appena il suo puzzle è finito: rilanciando, riparte dai puzzle mancanti.
+Risultati in results/<model>_<format>.jsonl.
 """
 import argparse, json, os, re, subprocess, sys, time
 import pandas as pd
@@ -45,6 +48,8 @@ PROMPT = (
 FORCE_AFTER_THINKING = "\n</think>\n\nAnswer:"     # Think interrotto mentre ragionava
 FORCE_ANSWER = "\nAnswer:"                          # ragionamento finito (o Instruct), ma risposta mancante
 FORCE_TOKENS = 24
+# spazio per il testo del puzzle oltre alla risposta: il PGN più lungo è circa 1.300 token
+PROMPT_ROOM = 2048 + 64
 
 SAN_RE = re.compile(r"(?:[KQRBN][a-h]?[1-8]?x?[a-h][1-8]|[a-h](?:x[a-h])?[1-8](?:=?[QRBN])?|O-O(?:-O)?)[+#]?")
 UCI_RE = re.compile(r"\b[a-h][1-8][a-h][1-8][qrbn]?\b")
@@ -158,8 +163,8 @@ def run_all(args):
     failed = []
     for m, f in jobs:
         cmd = [sys.executable, os.path.abspath(__file__), "--model", m, "--format", f]
-        for opt in ("limit", "max_unseen", "max_tokens", "think_budget", "tp", "gpu_mem", "version",
-                    "inflight", "engine"):
+        for opt in ("limit", "max_seen", "max_unseen", "max_tokens", "think_budget", "rank", "tp", "gpu_mem",
+                    "version", "inflight", "engine"):
             if getattr(args, opt) is not None:
                 cmd += [f"--{opt.replace('_', '-')}", str(getattr(args, opt))]
         for flag in ("fp8", "kv_fp8", "no_force"):
@@ -172,7 +177,8 @@ def run_all(args):
 
 
 def load_puzzles(args):
-    """Tutti i puzzle (originali e ribaltati), con --limit / --max-unseen / --version applicati."""
+    """I puzzle da fare (originali e ribaltati), con --limit / --max-seen / --max-unseen / --version,
+    in quest'ordine: un visto, un mai visto, un visto, ... ognuno subito seguito dal suo ribaltato."""
     dfs = []
     for path in DATASETS:
         if os.path.exists(path):
@@ -187,14 +193,19 @@ def load_puzzles(args):
     puzzles.loc[missing, "original_id"] = puzzles.loc[missing, "puzzle_id"]
     puzzles.loc[puzzles.version.isna() | (puzzles.version == ""), "version"] = "original"
     puzzles["group"] = puzzles.puzzle_id.str[0].map({"S": "seen", "U": "unseen"})
-    # --limit / --max-unseen: prendo i primi N puzzle originali di un ordine casuale fisso, con entrambe
-    # le versioni. L'ordine è sempre lo stesso: i 300 mai visti sono tra i 900, i 5 del pilota tra i 300.
-    caps = {"seen": args.limit, "unseen": min([n for n in (args.limit, args.max_unseen) if n], default=None)}
+    # ordine casuale fisso dei puzzle originali di ogni gruppo (sempre lo stesso): --limit / --max-seen /
+    # --max-unseen prendono i primi N, quindi i 300 sono tra i 900 e i 5 del pilota tra i 300
+    caps = {"seen": min([n for n in (args.limit, args.max_seen) if n], default=None),
+            "unseen": min([n for n in (args.limit, args.max_unseen) if n], default=None)}
+    pos = {}
     for grp, n in caps.items():
-        if n:
-            ids = pd.Series(sorted(set(puzzles.loc[puzzles.group == grp, "original_id"])))
-            keep = set(ids.sample(frac=1, random_state=0).iloc[:n])
-            puzzles = puzzles[(puzzles.group != grp) | puzzles.original_id.isin(keep)]
+        ids = pd.Series(sorted(set(puzzles.loc[puzzles.group == grp, "original_id"])))
+        order = list(ids.sample(frac=1, random_state=0))
+        for i, oid in enumerate(order[:n] if n else order):
+            pos[oid] = 2 * i + (grp == "unseen")             # visti nei posti pari, mai visti nei dispari
+    puzzles = puzzles[puzzles.original_id.isin(pos)].copy()
+    puzzles["order"] = puzzles.original_id.map(pos) * 2 + (puzzles.version != "original")
+    puzzles = puzzles.sort_values("order", kind="stable")
     if args.version != "both":
         puzzles = puzzles[puzzles.version == args.version]
     return puzzles.reset_index(drop=True)
@@ -214,12 +225,14 @@ def summarize(out_path):
         loss_unseen = acc["unseen", "original"] - acc["unseen", "mirrored"]
         print(f"\nperdita col ribaltamento: visti {loss_seen * 100:+.1f} punti, mai visti {loss_unseen * 100:+.1f} punti"
               f"\nstima della memoria (perdita visti - perdita mai visti): {(loss_seen - loss_unseen) * 100:+.1f} punti")
-    if "rank" in res:
+    if "logprob_correct" in res and res.logprob_correct.notna().any():
+        print("\nlog-probabilità media della mossa giusta (più alta = più sicuro):\n",
+              res.groupby(["group", "version"]).logprob_correct.mean().round(2).to_string())
+    if "rank" in res and res["rank"].notna().any():
         print("\nmossa giusta al 1° posto tra le legali:\n",
               res.assign(top1=res["rank"] == 1).groupby(["group", "version"]).top1.mean().round(3).to_string())
-    if "forced_answer" in res:
+    if "kind" in res and (res.kind != "base").any():
         print(f"\nrisposte forzate (limite di token raggiunto): {int(res.forced_answer.fillna(False).sum())} su {len(res)}")
-    if "think_tokens" in res:
         print(f"token di ragionamento: media {res.think_tokens.mean():.0f}, mediana {res.think_tokens.median():.0f}")
 
 
@@ -233,6 +246,8 @@ def main():
                     help="original puzzles, mirrored puzzles, or both (default)")
     ap.add_argument("--limit", type=int, default=None,
                     help="puzzles per group (seen / unseen), each in both versions (pilot)")
+    ap.add_argument("--max-seen", type=int, default=None,
+                    help="use at most N seen puzzles (same ones in both versions), to save time")
     ap.add_argument("--max-unseen", type=int, default=None,
                     help="use at most N unseen puzzles (same ones in both versions), to save time")
     ap.add_argument("--max-tokens", type=int, default=None, help="answer length limit (default: by model type)")
@@ -240,6 +255,9 @@ def main():
                     help="Think only: reasoning token limit; at the limit the model is asked to answer (default 16384)")
     ap.add_argument("--no-force", action="store_true",
                     help="do not force an answer when the token limit is reached")
+    ap.add_argument("--rank", default="correct", choices=["correct", "all", "none"],
+                    help="base only: log-probability of the correct move (default), ranking of all legal "
+                         "moves (all: about 35 times slower), or nothing")
     ap.add_argument("--tp", type=int, default=None, help="how many GPUs (default: all)")
     ap.add_argument("--gpu-mem", type=float, default=0.90,
                     help="fraction of GPU memory for vLLM (DGX Spark: 0.85)")
@@ -262,7 +280,9 @@ def main():
         max_tokens = args.think_budget
     tp = args.tp or max(1, torch.cuda.device_count())
     inflight = args.inflight or 256
+    precision = ("fp8" if args.fp8 else "bf16") + (" + kv fp8" if args.kv_fp8 else "")
     out_path = f"results/{args.model}_{args.format}.jsonl"
+    err_path = f"results/{args.model}_{args.format}_errors.jsonl"
     os.makedirs("results", exist_ok=True)
 
     puzzles = load_puzzles(args)
@@ -272,7 +292,7 @@ def main():
             done = {json.loads(l)["puzzle_id"] for l in f if l.strip()}
     puzzles = puzzles[~puzzles.puzzle_id.isin(done)]
     print(f"{args.model} ({args.format}): {len(puzzles)} puzzle da fare ({len(done)} già fatti), {tp} GPU, "
-          f"limite {max_tokens} token{', FP8' if args.fp8 else ''}", flush=True)
+          f"limite {max_tokens} token, pesi {precision}", flush=True)
     if puzzles.empty:
         summarize(out_path)
         return
@@ -282,9 +302,19 @@ def main():
         extra["quantization"] = "fp8"
     if args.kv_fp8:
         extra["kv_cache_dtype"] = "fp8"
-    llm = LLM(model=repo, tensor_parallel_size=tp, dtype="bfloat16",
-              max_model_len=max_tokens + 1024 + 64, enable_prefix_caching=True,
-              gpu_memory_utilization=args.gpu_mem, seed=0, **extra)
+    try:
+        llm = LLM(model=repo, tensor_parallel_size=tp, dtype="bfloat16",
+                  max_model_len=max_tokens + PROMPT_ROOM, enable_prefix_caching=True,
+                  gpu_memory_utilization=args.gpu_mem, seed=0, **extra)
+    except Exception as e:
+        # l'FP8 non parte su questa GPU / versione di vLLM: riparto da capo senza
+        # (prima tolgo --kv-fp8, poi --fp8); il processo viene sostituito, la memoria si libera
+        drop = "--kv-fp8" if args.kv_fp8 else "--fp8" if args.fp8 else None
+        if drop is None:
+            raise
+        print(f"\n!!! avvio fallito con {drop} ({type(e).__name__}: {str(e)[:300]})"
+              f"\n!!! riprovo senza {drop}\n", flush=True)
+        os.execv(sys.executable, [sys.executable] + [a for a in sys.argv if a != drop])
     tok = llm.get_tokenizer()
     if kind == "think":   # campionamento leggero: con temperatura 0 i modelli di ragionamento rischiano di ripetersi
         sp = SamplingParams(max_tokens=max_tokens, temperature=0.6, top_p=0.95, seed=0)
@@ -304,29 +334,46 @@ def main():
 
     todo = list(puzzles.itertuples())
     state = {}                    # puzzle in corso: richieste ancora aperte e risposte arrivate
-    n_done, n_tokens, nxt = 0, 0, 0
+    n_done, n_forced, n_skipped, n_tokens, nxt = 0, 0, 0, 0, 0
     t0 = last = time.time()
+    live = {}                     # token già scritti dalle risposte non ancora finite
+
+    def submit(rid, ids, params):
+        """Manda una richiesta a vLLM. Se vLLM la rifiuta (es. testo troppo lungo), lo scrivo in
+        results/..._errors.jsonl e vado avanti, invece di fermare tutto il lancio."""
+        try:
+            eng.add_request(rid, {"prompt_token_ids": ids}, params)
+            return True
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"[:500]
+            print(f"richiesta {rid} rifiutata da vLLM: {msg}", flush=True)
+            with open(err_path, "a", encoding="utf-8") as ef:
+                ef.write(json.dumps({"request": rid, "error": msg}, ensure_ascii=False) + "\n")
+            return False
 
     def add(p):
         b = chess.Board(p.fen)
         side = "White" if b.turn else "Black"
         st = {"p": p, "board": b, "need": 1, "scores": [], "moves": {}}
         if kind == "base":
-            prefix = base_prefix(p, side, args.format)
-            eng.add_request(f"{p.puzzle_id}|gen", {"prompt_token_ids": tok.encode(prefix + " ")}, sp)
-            # posizione della mossa giusta nella classifica di tutte le mosse legali
-            pre = tok.encode(prefix)
-            for k, m in enumerate(b.legal_moves):
-                # senza "+" e "#": altrimenti il simbolo di matto suggerirebbe la risposta
+            prefix = tok.encode(base_prefix(p, side, args.format))    # il modello scrive da sé " Qh7#"
+            if not submit(f"{p.puzzle_id}|gen", prefix, sp):
+                return False
+            # log-probabilità della mossa giusta (--rank correct) o di tutte le mosse legali (--rank all),
+            # senza "+" e "#": altrimenti il simbolo di matto suggerirebbe la risposta
+            moves = [] if args.rank == "none" else [m for m in b.legal_moves if args.rank == "all" or is_mate(b, m)]
+            for k, m in enumerate(moves):
                 mids = tok.encode(" " + b.san(m).rstrip("+#"), add_special_tokens=False)
-                st["moves"][k] = (m, len(pre))
-                eng.add_request(f"{p.puzzle_id}|rank|{k}", {"prompt_token_ids": pre + mids}, rank_sp)
-                st["need"] += 1
+                if submit(f"{p.puzzle_id}|rank|{k}", prefix + mids, rank_sp):
+                    st["moves"][k] = (m, len(prefix))
+                    st["need"] += 1
         else:
             text = PROMPT.format(intro=PROMPTS[args.format].format(position=position_text(p, args.format)), side=side)
             st["prompt_ids"] = chat_ids(tok, text)
-            eng.add_request(f"{p.puzzle_id}|gen", {"prompt_token_ids": st["prompt_ids"]}, sp)
+            if not submit(f"{p.puzzle_id}|gen", st["prompt_ids"], sp):
+                return False
         state[p.puzzle_id] = st
+        return True
 
     def write(st, f):
         p, b = st["p"], st["board"]
@@ -341,26 +388,33 @@ def main():
                "correct": is_mate(b, move),
                "think_tokens": gen["ntok"], "completion_tokens": gen["ntok"] + st.get("force_ntok", 0),
                "max_tokens": max_tokens, "forced_answer": forced,
-               "finish_reason": gen["finish"], "response": text}
+               "finish_reason": gen["finish"], "precision": precision, "response": text}
+        if "error" in st:
+            rec["error"] = st["error"]
         if kind == "base" and st["scores"]:
-            lst = sorted(st["scores"], key=lambda x: -x[0])
-            order = [m for _, m in lst]
-            correct = [m for m in order if is_mate(b, m)]
-            rec.update({"rank": order.index(correct[0]) + 1 if correct else None,
-                        "n_legal": len(order),
-                        "top_move": b.san(order[0]),
-                        "logprob_correct": next(lp for lp, m in lst if m == correct[0]) if correct else None})
+            lst = sorted(st["scores"], key=lambda x: -x[0])          # dalla mossa più probabile
+            mates = [x for x in lst if is_mate(b, x[1])]
+            rec["n_legal"] = b.legal_moves.count()
+            rec["logprob_correct"] = mates[0][0] if mates else None
+            if args.rank == "all":
+                rec["rank"] = lst.index(mates[0]) + 1 if mates else None
+                rec["top_move"] = b.san(lst[0][1])
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         f.flush()
+        return forced
 
     with open(out_path, "a", encoding="utf-8") as f:
         while nxt < len(todo) or eng.has_unfinished_requests():
             while nxt < len(todo) and len(state) < inflight:
-                add(todo[nxt])
+                if not add(todo[nxt]):
+                    n_skipped += 1
                 nxt += 1
             for o in eng.step():
                 if not o.finished:
+                    if o.outputs:      # risposta ancora in corso: conto i token scritti finora
+                        live[RID_RE.match(o.request_id).group(0)] = len(o.outputs[0].token_ids)
                     continue
+                live.pop(RID_RE.match(o.request_id).group(0), None)
                 pid, what, k = RID_RE.match(o.request_id).groups()
                 st = state[pid]
                 if what == "gen":
@@ -369,10 +423,13 @@ def main():
                     n_tokens += len(out.token_ids)
                     if kind != "base" and out.finish_reason == "length" and not args.no_force:
                         thinking = kind == "think" and "</think>" not in out.text
-                        st["suffix"] = FORCE_AFTER_THINKING if thinking else FORCE_ANSWER
-                        fids = st["prompt_ids"] + list(out.token_ids) + tok.encode(st["suffix"], add_special_tokens=False)
-                        eng.add_request(f"{pid}|force", {"prompt_token_ids": fids}, force_sp)
-                        st["need"] += 1
+                        suffix = FORCE_AFTER_THINKING if thinking else FORCE_ANSWER
+                        fids = st["prompt_ids"] + list(out.token_ids) + tok.encode(suffix, add_special_tokens=False)
+                        if submit(f"{pid}|force", fids, force_sp):
+                            st["suffix"] = suffix
+                            st["need"] += 1
+                        else:
+                            st["error"] = "risposta forzata rifiutata da vLLM"
                 elif what == "force":
                     out = o.outputs[0]
                     st["force"], st["force_ntok"] = out.text, len(out.token_ids)
@@ -383,15 +440,22 @@ def main():
                     st["scores"].append((sum(o.prompt_logprobs[j][ids[j]].logprob for j in range(n_pre, len(ids))), m))
                 st["need"] -= 1
                 if st["need"] == 0:
-                    write(st, f)
+                    n_forced += write(st, f)
                     del state[pid]
                     n_done += 1
             if time.time() - last > 60 or (nxt >= len(todo) and not state):
                 el = time.time() - t0
-                print(f"[{el / 60:.0f} min] {n_done}/{len(todo)} puzzle salvati | {n_tokens} token generati "
-                      f"({n_tokens / max(el, 1):.0f} token/s) | in corso {len(state)}", flush=True)
+                left = len(todo) - n_skipped - n_done
+                eta = f" | fine stimata tra {left * el / n_done / 3600:.1f} h" if n_done and left else ""
+                tot = n_tokens + sum(live.values())
+                print(f"[{el / 60:.0f} min] {n_done}/{len(todo)} puzzle salvati | {tot} token generati "
+                      f"({tot / max(el, 1):.0f} token/s) | in corso {len(state)}"
+                      + (f" | risposte forzate {n_forced}" if kind != "base" else "")
+                      + (f" | saltati {n_skipped}" if n_skipped else "") + eta, flush=True)
                 last = time.time()
 
+    if n_skipped:
+        print(f"\n{n_skipped} puzzle saltati perché vLLM li ha rifiutati: vedi {err_path}", flush=True)
     summarize(out_path)
 
 
