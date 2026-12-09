@@ -281,8 +281,10 @@ def main():
     tp = args.tp or max(1, torch.cuda.device_count())
     inflight = args.inflight or 256
     precision = ("fp8" if args.fp8 else "bf16") + (" + kv fp8" if args.kv_fp8 else "")
-    out_path = f"results/{args.model}_{args.format}.jsonl"
-    err_path = f"results/{args.model}_{args.format}_errors.jsonl"
+    # con --version original/mirrored ogni versione ha il suo file: due job su due nodi non scrivono mai nello stesso
+    tag = f"{args.model}_{args.format}" + ("" if args.version == "both" else f"_{args.version}")
+    out_path = f"results/{tag}.jsonl"
+    err_path = f"results/{tag}_errors.jsonl"
     os.makedirs("results", exist_ok=True)
 
     puzzles = load_puzzles(args)
