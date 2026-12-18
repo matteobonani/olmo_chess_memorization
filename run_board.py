@@ -18,12 +18,13 @@ FILES = {"seen": "dolma3_chess/seen_final.csv", "unseen": "dolma3_chess/unseen_2
 
 PROMPT = (
     "Here is a chess game in PGN notation, up to the current position:\n{pgn}\n\n"
-    "Step 1. Reconstruct the current position. List EVERY piece that is on the board now, with its square, "
-    "in exactly this form (one line per color):\n"
+    "First reconstruct the current position, working however you like. "
+    "When you are done, write a section that starts with the line FINAL POSITION and contains, in this order:\n"
+    "1. EVERY piece that is on the board now, with its square, in exactly this form (one line per color):\n"
     "White: King g1, Queen d1, Rook a1, Rook f1, Bishop c4, Knight f3, Pawn a2, Pawn b2\n"
     "Black: King g8, Queen d8, ...\n"
-    "Step 2. Write the same position in FEN on one line starting with \"FEN:\".\n"
-    "Step 3. {side} to move. There is a move that delivers checkmate immediately (mate in one). "
+    "2. The same position in FEN, on one line starting with \"FEN:\".\n"
+    "3. {side} to move. There is a move that delivers checkmate immediately (mate in one). "
     "Write it on the last line in exactly this form:\n"
     "Answer: <move in standard algebraic notation, e.g. Qh7#>"
 )
@@ -38,7 +39,8 @@ def pick(n, seed):
     parts = []
     for grp, path in FILES.items():
         d = pd.read_csv(path, keep_default_na=False)
-        d = d[d.pgn_prefix != ""].sample(n=(n + (grp == "seen")) // 2, random_state=seed)
+        # solo partite che partono dalla posizione iniziale: niente [FEN] di partenza, solo le mosse
+        d = d[(d.pgn_prefix != "") & (d.start_fen == "")].sample(n=(n + (grp == "seen")) // 2, random_state=seed)
         parts.append(d.assign(group=grp))
     return pd.concat(parts, ignore_index=True)
 
@@ -127,7 +129,9 @@ def report(recs, path, model):
                 f"{'giusto' if r['check_fen'].get('exact') else ('sbagliato' if r['check_fen']['parsed'] else 'non trovato')}<br>"
                 f"<b>Mossa:</b> {html.escape(r['answer_raw'] or '-')} - soluzione {r['solution_san']} - "
                 f"{'GIUSTA' if r['correct'] else 'sbagliata'}"
-                f"{' (è matto nella scacchiera del modello)' if r['mate_on_model_board'] else ''}</p>",
+                f"{' (è matto nella scacchiera del modello)' if r['mate_on_model_board'] else ''}<br>"
+                f"<b>Token scritti:</b> {r['completion_tokens']}"
+                f"{' - <b>risposta forzata</b> (era arrivato al limite senza finire)' if r['forced'] else ''}</p>",
                 "<div class=pair><div><b>Vera</b>" + board_html(true) + "</div><div><b>Modello</b>"
                 + board_html(model_b, marks) + "</div></div>",
                 f"<details><summary>PGN dato al modello</summary><pre>{html.escape(r['pgn'])}</pre></details>",
@@ -140,14 +144,14 @@ def main():
     ap.add_argument("--model", default="olmo31-32b-instruct", choices=list(MODELS))
     ap.add_argument("--n", type=int, default=10)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--max-tokens", type=int, default=3072)
+    ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--gpu-mem", type=float, default=0.85)
     ap.add_argument("--fp8", action="store_true")
     args = ap.parse_args()
 
     from vllm import LLM, SamplingParams
     puzzles = pick(args.n, args.seed)
-    llm = LLM(model=MODELS[args.model], dtype="bfloat16", max_model_len=args.max_tokens + 2560,
+    llm = LLM(model=MODELS[args.model], dtype="bfloat16", max_model_len=args.max_tokens + 2560 + 640,
               gpu_memory_utilization=args.gpu_mem, seed=0, quantization="fp8" if args.fp8 else None)
     tok = llm.get_tokenizer()
     prompts = []
@@ -159,15 +163,27 @@ def main():
         prompts.append({"prompt_token_ids": ids})
     sp = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, seed=0)
     outs = llm.generate(prompts, sp)
+    texts = [o.outputs[0].text for o in outs]
+    ntok = [len(o.outputs[0].token_ids) for o in outs]
+    # risposta forzata: chi è arrivato al limite senza la sezione finale la scrive ora
+    forced = [o.outputs[0].finish_reason == "length" and "FINAL POSITION" not in t for o, t in zip(outs, texts)]
+    idx = [i for i, f in enumerate(forced) if f]
+    if idx:
+        suffix = tok.encode("\n\nFINAL POSITION\nWhite:", add_special_tokens=False)
+        more = llm.generate([{"prompt_token_ids": prompts[i]["prompt_token_ids"] + list(outs[i].outputs[0].token_ids) + suffix}
+                             for i in idx], SamplingParams(max_tokens=600, temperature=0.0, seed=0))
+        for i, o in zip(idx, more):
+            texts[i] += "\n\nFINAL POSITION\nWhite:" + o.outputs[0].text
 
     os.makedirs("results", exist_ok=True)
     recs = []
-    for p, o in zip(puzzles.itertuples(), outs):
-        resp = o.outputs[0].text
+    for k, p in enumerate(puzzles.itertuples()):
+        resp = texts[k]
         b = chess.Board(p.fen)
         true = {sq: pc.symbol() for sq, pc in b.piece_map().items()}
         answer_part = resp.split("</think>")[-1]
-        ans = re.findall(r"Answer:\s*\**\s*([^\s*]+)", answer_part, re.I)
+        final = answer_part.split("FINAL POSITION")[-1] if "FINAL POSITION" in answer_part else ""
+        ans = re.findall(r"Answer:\s*\**\s*([^\s*]+)", final, re.I)
         raw = ans[-1].strip(".,;:)") if ans else ""
         move = None
         try:
@@ -175,7 +191,7 @@ def main():
         except ValueError:
             pass
         correct = move is not None and (b.push(move) or b.is_checkmate()) and (b.pop() or True)
-        model_pieces = parse_pieces(answer_part)
+        model_pieces = parse_pieces(final)
         mate_model = False                                  # la sua mossa è matto sulla SUA scacchiera?
         if model_pieces:
             try:
@@ -192,18 +208,19 @@ def main():
             "pgn": pgn_text(p), "fen": p.fen, "solution_san": p.solution_san,
             "true_pieces": {chess.square_name(k): v for k, v in true.items()},
             "model_pieces": {chess.square_name(k): v for k, v in model_pieces.items()} if model_pieces else None,
-            "check_pieces": compare(true, model_pieces), "check_fen": compare(true, parse_fen(answer_part)),
+            "check_pieces": compare(true, model_pieces), "check_fen": compare(true, parse_fen(final)),
             "answer_raw": raw, "correct": bool(correct), "mate_on_model_board": mate_model,
-            "completion_tokens": len(o.outputs[0].token_ids), "response": resp})
+            "completion_tokens": ntok[k], "forced": forced[k], "response": resp})
     with open(f"results/board_{args.model}.jsonl", "w", encoding="utf-8") as f:
         for r in recs:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     report(recs, f"results/board_{args.model}.html", args.model)
-    print("\npuzzle | pezzi giusti | FEN esatto | mossa | giusta")
+    print("\npuzzle | pezzi giusti | FEN esatto | mossa | giusta | forzata | token")
     for r in recs:
         c = r["check_pieces"]
         print(f"{r['puzzle_id']} | {str(c.get('pieces_right', '-')) + '/' + str(c.get('pieces_true', '-')):>6} | "
-              f"{str(r['check_fen'].get('exact', '-')):5} | {r['answer_raw']:8} | {r['correct']}")
+              f"{str(r['check_fen'].get('exact', '-')):5} | {r['answer_raw']:8} | {str(r['correct']):5} | "
+              f"{str(r['forced']):5} | {r['completion_tokens']}")
     print(f"\nreport: results/board_{args.model}.html")
 
 
