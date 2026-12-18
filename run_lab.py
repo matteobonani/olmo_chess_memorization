@@ -30,6 +30,8 @@ MAIN_MODELS = ["olmo3-32b-base", "olmo31-32b-instruct", "olmo31-32b-think"]   # 
 FORMATS = {"base": ["fen", "pgn"], "instruct": ["fen", "pgn", "pieces"], "think": ["fen", "pgn", "pieces"]}
 DATASETS = ["dolma3_chess/seen_final.csv", "dolma3_chess/unseen_2000.csv",           # originali
             "dolma3_chess/seen_mirrored.csv", "dolma3_chess/unseen_mirrored.csv"]   # ribaltati (build_mirrored.py)
+# --dataset perturbed: gli stessi puzzle con una mossa del PGN cambiata a caso (build_perturbed.py)
+DATASETS_PERTURBED = [f.replace(".csv", "_perturbed.csv") for f in DATASETS]
 
 PROMPTS = {
     "fen": "Here is a chess position in FEN notation:\n{position}\n\n",
@@ -164,7 +166,7 @@ def run_all(args):
     for m, f in jobs:
         cmd = [sys.executable, os.path.abspath(__file__), "--model", m, "--format", f]
         for opt in ("limit", "max_seen", "max_unseen", "max_tokens", "think_budget", "rank", "tp", "gpu_mem",
-                    "version", "inflight", "engine"):
+                    "version", "inflight", "engine", "dataset"):
             if getattr(args, opt) is not None:
                 cmd += [f"--{opt.replace('_', '-')}", str(getattr(args, opt))]
         for flag in ("fp8", "kv_fp8", "no_force"):
@@ -180,7 +182,7 @@ def load_puzzles(args):
     """I puzzle da fare (originali e ribaltati), con --limit / --max-seen / --max-unseen / --version,
     in quest'ordine: un visto, un mai visto, un visto, ... ognuno subito seguito dal suo ribaltato."""
     dfs = []
-    for path in DATASETS:
+    for path in (DATASETS_PERTURBED if args.dataset == "perturbed" else DATASETS):
         if os.path.exists(path):
             dfs.append(pd.read_csv(path, keep_default_na=False))
         else:
@@ -244,6 +246,8 @@ def main():
                     help='position format, "all" for every format valid for the model')
     ap.add_argument("--version", default="both", choices=["original", "mirrored", "both"],
                     help="original puzzles, mirrored puzzles, or both (default)")
+    ap.add_argument("--dataset", default="main", choices=["main", "perturbed"],
+                    help="main: i puzzle normali; perturbed: gli stessi con una mossa del PGN cambiata")
     ap.add_argument("--limit", type=int, default=None,
                     help="puzzles per group (seen / unseen), each in both versions (pilot)")
     ap.add_argument("--max-seen", type=int, default=None,
@@ -282,7 +286,8 @@ def main():
     inflight = args.inflight or 256
     precision = ("fp8" if args.fp8 else "bf16") + (" + kv fp8" if args.kv_fp8 else "")
     # con --version original/mirrored ogni versione ha il suo file: due job su due nodi non scrivono mai nello stesso
-    tag = f"{args.model}_{args.format}" + ("" if args.version == "both" else f"_{args.version}")
+    tag = f"{args.model}_{args.format}" + ("" if args.version == "both" else f"_{args.version}") \
+        + ("_perturbed" if args.dataset == "perturbed" else "")
     out_path = f"results/{tag}.jsonl"
     err_path = f"results/{tag}_errors.jsonl"
     os.makedirs("results", exist_ok=True)
